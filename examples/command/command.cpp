@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <map>
@@ -25,9 +26,10 @@
 struct whisper_params {
     int32_t n_threads  = std::min(4, (int32_t) std::thread::hardware_concurrency());
     int32_t prompt_ms  = 5000;
-    int32_t command_ms = 8000;
+    int32_t command_ms = 15000;
+    int32_t pause_ms   = 1800;
     int32_t capture_id = -1;
-    int32_t max_tokens = 32;
+    int32_t max_tokens = 64;
     int32_t audio_ctx  = 0;
 
     float vad_thold  = 0.6f;
@@ -69,6 +71,7 @@ static bool whisper_params_parse(int argc, char ** argv, whisper_params & params
         else if (arg == "-t"     || arg == "--threads")       { params.n_threads     = std::stoi(argv[++i]); }
         else if (arg == "-pms"   || arg == "--prompt-ms")     { params.prompt_ms     = std::stoi(argv[++i]); }
         else if (arg == "-cms"   || arg == "--command-ms")    { params.command_ms    = std::stoi(argv[++i]); }
+        else if (arg == "-pau"   || arg == "--pause-ms")      { params.pause_ms      = std::stoi(argv[++i]); }
         else if (arg == "-c"     || arg == "--capture")       { params.capture_id    = std::stoi(argv[++i]); }
         else if (arg == "-mt"    || arg == "--max-tokens")    { params.max_tokens    = std::stoi(argv[++i]); }
         else if (arg == "-ac"    || arg == "--audio-ctx")     { params.audio_ctx     = std::stoi(argv[++i]); }
@@ -107,7 +110,8 @@ void whisper_print_usage(int /*argc*/, char ** argv, const whisper_params & para
     fprintf(stderr, "  -h,         --help           [default] show this help message and exit\n");
     fprintf(stderr, "  -t N,       --threads N      [%-7d] number of threads to use during computation\n", params.n_threads);
     fprintf(stderr, "  -pms N,     --prompt-ms N    [%-7d] prompt duration in milliseconds\n",             params.prompt_ms);
-    fprintf(stderr, "  -cms N,     --command-ms N   [%-7d] command duration in milliseconds\n",            params.command_ms);
+    fprintf(stderr, "  -cms N,     --command-ms N   [%-7d] max command duration in milliseconds\n",        params.command_ms);
+    fprintf(stderr, "  -pau N,     --pause-ms N     [%-7d] silence duration in ms to end a command\n",     params.pause_ms);
     fprintf(stderr, "  -c ID,      --capture ID     [%-7d] capture device ID\n",                           params.capture_id);
     fprintf(stderr, "  -mt N,      --max-tokens N   [%-7d] maximum number of tokens per audio chunk\n",    params.max_tokens);
     fprintf(stderr, "  -ac N,      --audio-ctx N    [%-7d] audio context size (0 - all)\n",                params.audio_ctx);
@@ -502,9 +506,10 @@ static int always_prompt_transcription(struct whisper_context * ctx, audio_async
         }
 
         {
-            audio.get(2000, pcmf32_cur);
+            const int32_t vad_window_ms = std::max(2000, 2 * params.pause_ms);
+            audio.get(vad_window_ms, pcmf32_cur);
 
-            if (::vad_simple(pcmf32_cur, WHISPER_SAMPLE_RATE, 1000, params.vad_thold, params.freq_thold, params.print_energy)) {
+            if (::vad_simple(pcmf32_cur, WHISPER_SAMPLE_RATE, params.pause_ms, params.vad_thold, params.freq_thold, params.print_energy)) {
                 fprintf(stdout, "%s: Speech detected! Processing ...\n", __func__);
 
                 int64_t t_ms = 0;
@@ -568,10 +573,16 @@ static int process_general_transcription(struct whisper_context * ctx, audio_asy
     std::vector<float> pcmf32_cur;
     std::vector<float> pcmf32_prompt;
 
-    std::string k_prompt = "Ok Whisper, start listening for commands.";
+    auto to_lower = [](std::string s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+        return s;
+    };
+
+    std::string k_prompt = "Ok, Bender.";
     if (!params.prompt.empty()) {
         k_prompt = params.prompt;
     }
+    const std::string k_prompt_lower = to_lower(k_prompt);
 
     fprintf(stderr, "\n");
     fprintf(stderr, "%s: general-purpose mode\n", __func__);
@@ -593,9 +604,11 @@ static int process_general_transcription(struct whisper_context * ctx, audio_asy
         }
 
         {
-            audio.get(2000, pcmf32_cur);
+            const int32_t cur_pause_ms  = have_prompt ? params.pause_ms : std::min(params.pause_ms, 1000);
+            const int32_t vad_window_ms = std::max(2000, 2 * cur_pause_ms);
+            audio.get(vad_window_ms, pcmf32_cur);
 
-            if (::vad_simple(pcmf32_cur, WHISPER_SAMPLE_RATE, 1000, params.vad_thold, params.freq_thold, params.print_energy)) {
+            if (::vad_simple(pcmf32_cur, WHISPER_SAMPLE_RATE, cur_pause_ms, params.vad_thold, params.freq_thold, params.print_energy)) {
                 fprintf(stdout, "%s: Speech detected! Processing ...\n", __func__);
 
                 int64_t t_ms = 0;
@@ -610,9 +623,9 @@ static int process_general_transcription(struct whisper_context * ctx, audio_asy
 
                     fprintf(stdout, "%s: Heard '%s%s%s', (t = %d ms, p = %.2f%%)\n", __func__, "\033[1m", txt.c_str(), "\033[0m", (int) t_ms, p);
 
-                    const float sim = similarity(txt, k_prompt);
+                    const float sim = similarity(to_lower(txt), k_prompt_lower);
 
-                    if (txt.length() < 0.8*k_prompt.length() || txt.length() > 1.2*k_prompt.length() || sim < 0.8f) {
+                    if (txt.length() < 0.7*k_prompt.length() || txt.length() > 1.4*k_prompt.length() || sim < 0.7f) {
                         fprintf(stdout, "%s: WARNING: prompt not recognized, try again\n", __func__);
                         ask_prompt = true;
                     } else {
@@ -646,16 +659,17 @@ static int process_general_transcription(struct whisper_context * ctx, audio_asy
                     //fprintf(stdout, "%s: heard '%s'\n", __func__, txt.c_str());
 
                     // find the prompt in the text
+                    const std::string txt_lower = to_lower(txt);
                     float best_sim = 0.0f;
                     size_t best_len = 0;
-                    for (size_t n = 0.8*k_prompt.size(); n <= 1.2*k_prompt.size(); ++n) {
-                        if (n >= txt.size()) {
+                    for (size_t n = 0.7*k_prompt.size(); n <= 1.4*k_prompt.size(); ++n) {
+                        if (n > txt.size()) {
                             break;
                         }
 
-                        const auto prompt = txt.substr(0, n);
+                        const auto prompt = txt_lower.substr(0, n);
 
-                        const float sim = similarity(prompt, k_prompt);
+                        const float sim = similarity(prompt, k_prompt_lower);
 
                         //fprintf(stderr, "%s: prompt = '%s', sim = %f\n", __func__, prompt.c_str(), sim);
 
@@ -665,12 +679,14 @@ static int process_general_transcription(struct whisper_context * ctx, audio_asy
                         }
                     }
 
-                    fprintf(stdout, "%s:   DEBUG: txt = '%s', prob = %.2f%%\n", __func__, txt.c_str(), p);
-                    if (best_len == 0) {
+                    fprintf(stdout, "%s:   DEBUG: txt = '%s', prob = %.2f%%, prompt_sim = %.2f\n", __func__, txt.c_str(), p, best_sim);
+
+                    // Only strip the prefix if it actually matched the activation phrase.
+                    // Otherwise Whisper omitted the prepended prompt audio and txt is already the command.
+                    const std::string command = (best_sim >= 0.6f) ? ::trim(txt.substr(best_len)) : txt;
+                    if (command.empty()) {
                         fprintf(stdout, "%s: WARNING: command not recognized, try again\n", __func__);
                     } else {
-                        // cut the prompt from the decoded text
-                        const std::string command = ::trim(txt.substr(best_len));
                         fprintf(stdout, "%s: Command '%s%s%s', (t = %d ms)\n", __func__, "\033[1m", command.c_str(), "\033[0m", (int) t_ms);
                         if (fout.is_open()) {
                             fout << command << std::endl;
